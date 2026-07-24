@@ -1,0 +1,50 @@
+# --- TERRAFORM STATE (CRITICAL: NEVER COMMIT) ---
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+terraform.tfstate.d/
+**/terraform.tfstate.d/
+.terraform.tfstate.lock.info
+
+# --- LOCAL TERRAFORM DIRECTORIES ---
+.terraform/
+**/.terraform/*
+
+# --- SENSITIVE VARIABLES ---
+# Ignore all .tfvars by default (may contain secrets)
+*.tfvars
+*.tfvars.json
+# EXCEPTION: Allow sanitized parameter templates
+!*.parameters.tfvars
+!uat.tfvars
+!terraform.tfvars.example
+
+# --- BICEP BUILD ARTIFACTS ---
+# Ignore compiled JSON, keep source & parameters
+deployment/bicep/localparam*.json
+deployment/bicep/localmain.bicep
+deployment/bicep/main.json
+*.local.*
+!bicep/parameters.*.json
+
+# --- CLI & CONFIG ---
+.terraformrc
+terraform.rc
+backend.hcl
+.azure/
+*.azureprofile
+
+# --- PLAN FILES ---
+*.tfplan
+*.tfplan.json
+**/tfplan.json
+
+# --- LOGS & CRASHES ---
+crash.log
+crash.*.log
+
+# --- OS & IDE ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/   
