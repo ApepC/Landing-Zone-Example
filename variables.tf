@@ -48,7 +48,11 @@ variable "alert_email" {
   type        = string
 }
 
-variable "github_username" {
-  description = "GitHub username for the custom script extension"
+variable "admin_ssh_public_key" {
+  description = "SSH public key for the VM admin user, e.g. the contents of ~/.ssh/id_ed25519.pub"
   type        = string
+  validation {
+    condition     = can(regex("^(ssh-(rsa|ed25519)|ecdsa-sha2-nistp[0-9]+) ", var.admin_ssh_public_key))
+    error_message = "admin_ssh_public_key must be an OpenSSH public key (ssh-ed25519, ssh-rsa or ecdsa)."
+  }
 }
