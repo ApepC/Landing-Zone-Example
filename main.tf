@@ -1,16 +1,23 @@
 # Configure the Azure provider
 terraform {
-  required_version = ">= 1.0"
+  required_version = ">= 1.6.0"
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 3.0"
+      version = "~> 4.0"
     }
   }
 }
 
+# azurerm 4.x reads the subscription from ARM_SUBSCRIPTION_ID (or `az account show`).
 provider "azurerm" {
   features {}
+}
+
+locals {
+  bastion_subnet_prefix    = cidrsubnet(var.hub_address_space, 8, 0)
+  gateway_subnet_prefix    = cidrsubnet(var.hub_address_space, 8, 1)
+  management_subnet_prefix = cidrsubnet(var.hub_address_space, 8, 2)
 }
 
 # Create a resource group for the hub resources
@@ -34,14 +41,22 @@ resource "azurerm_subnet" "hub_bastion_subnet" {
   name                 = "AzureBastionSubnet"
   resource_group_name  = azurerm_resource_group.hub_rg.name
   virtual_network_name = azurerm_virtual_network.hub_vnet.name
-  address_prefixes     = [cidrsubnet(var.hub_address_space, 8, 0)]
+  address_prefixes     = [local.bastion_subnet_prefix]
 }
 
+# Reserved for a future VPN or ExpressRoute gateway. Azure doesn't allow VMs here.
 resource "azurerm_subnet" "hub_gateway_subnet" {
   name                 = "GatewaySubnet"
   resource_group_name  = azurerm_resource_group.hub_rg.name
   virtual_network_name = azurerm_virtual_network.hub_vnet.name
-  address_prefixes     = [cidrsubnet(var.hub_address_space, 8, 1)]
+  address_prefixes     = [local.gateway_subnet_prefix]
+}
+
+resource "azurerm_subnet" "hub_management_subnet" {
+  name                 = "snet-management"
+  resource_group_name  = azurerm_resource_group.hub_rg.name
+  virtual_network_name = azurerm_virtual_network.hub_vnet.name
+  address_prefixes     = [local.management_subnet_prefix]
 }
 
 # Create a resource group for the spoke resources
@@ -103,6 +118,19 @@ resource "azurerm_network_security_group" "web_nsg" {
     source_port_range          = "*"
     destination_port_range     = "443"
     source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+
+  # Lets Azure Bastion in the hub reach the web server over SSH through the peering
+  security_rule {
+    name                       = "AllowSSHFromBastion"
+    priority                   = 120
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefix      = local.bastion_subnet_prefix
     destination_address_prefix = "*"
   }
 
@@ -169,7 +197,7 @@ resource "azurerm_bastion_host" "bastion" {
   }
 }
 
-# Create a jumpbox VM in the hub network
+# Create a jumpbox VM in the hub management subnet
 resource "azurerm_network_interface" "jumpbox_nic" {
   name                = "nic-${var.prefix}-jumpbox"
   location            = azurerm_resource_group.hub_rg.location
@@ -178,7 +206,7 @@ resource "azurerm_network_interface" "jumpbox_nic" {
 
   ip_configuration {
     name                          = "internal"
-    subnet_id                     = azurerm_subnet.hub_gateway_subnet.id
+    subnet_id                     = azurerm_subnet.hub_management_subnet.id
     private_ip_address_allocation = "Dynamic"
   }
 }
@@ -197,7 +225,7 @@ resource "azurerm_linux_virtual_machine" "jumpbox" {
 
   admin_ssh_key {
     username   = var.admin_username
-    public_key = file("~/.ssh/id_rsa.pub")
+    public_key = var.admin_ssh_public_key
   }
 
   os_disk {
@@ -208,8 +236,7 @@ resource "azurerm_linux_virtual_machine" "jumpbox" {
   source_image_reference {
     publisher = "Canonical"
     offer     = "0001-com-ubuntu-server-jammy"
-    product   = "22_04-lts"
-    sku       = "22_04-lts"
+    sku       = "22_04-lts-gen2"
     version   = "latest"
   }
 }
@@ -254,7 +281,7 @@ resource "azurerm_linux_virtual_machine" "web" {
 
   admin_ssh_key {
     username   = var.admin_username
-    public_key = file("~/.ssh/id_rsa.pub")
+    public_key = var.admin_ssh_public_key
   }
 
   os_disk {
@@ -265,13 +292,13 @@ resource "azurerm_linux_virtual_machine" "web" {
   source_image_reference {
     publisher = "Canonical"
     offer     = "0001-com-ubuntu-server-jammy"
-    product   = "22_04-lts"
-    sku       = "22_04-lts"
+    sku       = "22_04-lts-gen2"
     version   = "latest"
   }
 }
 
-# Install Nginx on the web server using custom script extension
+# Install Nginx on the web server. The script ships inline, so the VM doesn't need to
+# download it from GitHub.
 resource "azurerm_virtual_machine_extension" "web_nginx" {
   name                 = "install-nginx"
   virtual_machine_id   = azurerm_linux_virtual_machine.web.id
@@ -279,12 +306,9 @@ resource "azurerm_virtual_machine_extension" "web_nginx" {
   type                 = "CustomScript"
   type_handler_version = "2.1"
 
-  settings = <<SETTINGS
-    {
-        "fileUris": ["https://raw.githubusercontent.com/${var.github_username}/azure-hub-spoke-lz/main/scripts/install_nginx.sh"],
-        "commandToExecute": "bash install_nginx.sh"
-    }
-SETTINGS
+  settings = jsonencode({
+    script = filebase64("${path.module}/scripts/install_nginx.sh")
+  })
 }
 
 # Create Log Analytics Workspace for monitoring
@@ -325,29 +349,27 @@ resource "azurerm_monitor_metric_alert" "web_cpu_alert" {
     threshold        = 80
   }
 
-  window_size              = "PT5M"
-  frequency                = "PT1M"
-  severity                 = 2
-  auto_mitigate            = false
+  window_size   = "PT5M"
+  frequency     = "PT1M"
+  severity      = 2
+  auto_mitigate = false
 
   action {
     action_group_id = azurerm_monitor_action_group.main.id
   }
 }
 
-# Create an Azure Policy assignment (allowed locations)
-resource "azurerm_policy_assignment" "allowed_locations" {
+# Create an Azure Policy assignment (allowed locations) on the spoke resource group
+resource "azurerm_resource_group_policy_assignment" "allowed_locations" {
   name                 = "policy-${var.prefix}-allowed-locations"
-  scope                = azurerm_resource_group.spoke_rg.id
+  resource_group_id    = azurerm_resource_group.spoke_rg.id
   policy_definition_id = "/providers/Microsoft.Authorization/policyDefinitions/e56962a6-4747-49cd-b67b-bf8b01975c4c"
   description          = "Policy to allow resource creation only in approved locations"
   display_name         = "Allowed Locations"
 
-  parameters = <<PARAMETERS
-    {
-      "listOfAllowedLocations": {
-        "value": [var.location]
-      }
+  parameters = jsonencode({
+    listOfAllowedLocations = {
+      value = [var.location]
     }
-  PARAMETERS
+  })
 }
